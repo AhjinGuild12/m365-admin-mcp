@@ -26,7 +26,7 @@ GRAPH_GRANTS: tuple[str, ...] = (
     "Place.Read.All",
     "Reports.Read.All",
 )
-EXO_GRANTS: tuple[str, ...] = ("Exchange.ManageAsAppV2",)
+EXO_GRANTS: tuple[str, ...] = ("Exchange.AdminAPI.ManageAsApp",)
 
 # endpoint -> {cmdlet: allowed parameter names}. One Get- cmdlet per endpoint.
 EXO_ENDPOINTS: dict[str, dict[str, frozenset[str]]] = {

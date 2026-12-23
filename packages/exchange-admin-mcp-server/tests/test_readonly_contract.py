@@ -59,7 +59,7 @@ def test_grants_are_exact() -> None:
         "Place.Read.All",
         "Reports.Read.All",
     )
-    assert EXO_GRANTS == ("Exchange.ManageAsAppV2",)
+    assert EXO_GRANTS == ("Exchange.AdminAPI.ManageAsApp",)
 
 
 def test_ast_import_policy_passes_and_catches_bypass_fixtures(tmp_path: Path) -> None:
