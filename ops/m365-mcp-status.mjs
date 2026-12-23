@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-/**
- * m365-mcp-status.mjs — unified read-only health, ACL, baseline, and expiry status across all 5 workloads.
- * Never prints secret values or fragments.
- */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,11 +6,13 @@ import { fileURLToPath } from 'node:url';
 
 import {
   EXPIRY_WARN_DAYS,
+  IS_WIN,
   assertIntegrity,
   envFileName,
   isPlaceholderValue,
   normalizePrefix,
   readActiveBaseline,
+  readBaselineAndEnvBatchedWin,
   readEnvFile,
   requiredVars,
 } from './m365-mcp-launch-core.mjs';
@@ -47,10 +45,101 @@ function silenceStderr(fn) {
   }
 }
 
+function inspectBaseline(row, { configDir, desc, expectedWorkspaceRoot, preloadedBaseline, cache }) {
+  const baseCheck = preloadedBaseline
+    ? { result: preloadedBaseline, error: null }
+    : silenceStderr(() => readActiveBaseline(configDir, desc));
+  if (baseCheck.error) {
+    const msg = String(baseCheck.error.message || baseCheck.error);
+    if (/missing active baseline/i.test(msg)) {
+      row.baseline = 'missing';
+      row.acl = 'unchecked';
+    } else if (/NTFS|mode is|owner|symlink|reparse|parent/i.test(msg)) {
+      row.baseline = 'acl_error';
+      row.acl = 'fail';
+      row.detail = msg;
+    } else {
+      row.baseline = 'invalid';
+      row.acl = 'ok';
+      row.detail = msg;
+    }
+    return;
+  }
+
+  row.acl = 'ok';
+  const recorded = baseCheck.result && baseCheck.result.workspaceRoot;
+  row.workspaceRoot = recorded || null;
+  if (
+    expectedWorkspaceRoot &&
+    recorded &&
+    path.resolve(recorded).toLowerCase() !== path.resolve(expectedWorkspaceRoot).toLowerCase()
+  ) {
+    row.baseline = 'workspace_mismatch';
+    row.detail = `recorded=${recorded}`;
+    return;
+  }
+
+  const intCheck = silenceStderr(() =>
+    assertIntegrity(configDir, expectedWorkspaceRoot || recorded, desc, {
+      expectedBaseline: baseCheck.result,
+      cache,
+    }),
+  );
+  if (intCheck.error) {
+    row.baseline = 'mismatch';
+    row.detail = String(intCheck.error.message || intCheck.error);
+  } else {
+    row.baseline = 'ok';
+  }
+}
+
+function inspectCredentials(row, { configDir, desc, preloadedEnv }) {
+  const envPath = path.join(configDir, envFileName(desc));
+  if (!preloadedEnv && !fs.existsSync(envPath)) {
+    row.credentials = 'missing';
+    return;
+  }
+  const envCheck = preloadedEnv
+    ? { result: preloadedEnv, error: null }
+    : silenceStderr(() => readEnvFile(configDir, desc));
+  if (envCheck.error) {
+    row.acl = 'fail';
+    row.credentials = 'acl_error';
+    row.detail = String(envCheck.error.message || envCheck.error);
+    return;
+  }
+  const fileEnv = envCheck.result || {};
+  const req = requiredVars(desc.envPrefix);
+  if (req.some((k) => !fileEnv[k] || String(fileEnv[k]).trim() === '')) {
+    row.credentials = 'incomplete';
+    return;
+  }
+  if (req.some((k) => isPlaceholderValue(fileEnv[k]))) {
+    row.credentials = 'placeholder';
+    return;
+  }
+  const expKey = `${normalizePrefix(desc.envPrefix)}_SECRET_EXPIRES`;
+  const ms = Date.parse(String(fileEnv[expKey]).trim());
+  if (Number.isNaN(ms)) {
+    row.credentials = 'malformed_expiry';
+    return;
+  }
+  const days = Math.floor((ms - Date.now()) / (86400 * 1000));
+  row.expiresInDays = days;
+  if (ms <= Date.now()) {
+    row.credentials = 'expired';
+  } else if (days <= EXPIRY_WARN_DAYS) {
+    row.credentials = 'expiring_soon';
+  } else {
+    row.credentials = 'provisioned';
+  }
+}
+
 export function inspectWorkload({
   workload,
   configRoot = path.join(os.userInfo().homedir, '.config'),
   expectedWorkspaceRoot = WORKSPACE_ROOT,
+  cache = null,
 } = {}) {
   const configDir = path.join(configRoot, workload.configDirName);
   const desc = { ...workload.descriptor, configDir };
@@ -69,87 +158,22 @@ export function inspectWorkload({
     return row;
   }
 
-  const baseCheck = silenceStderr(() => readActiveBaseline(configDir, desc));
-  if (baseCheck.error) {
-    const msg = String(baseCheck.error.message || baseCheck.error);
-    if (/missing active baseline/i.test(msg)) {
-      row.baseline = 'missing';
-      row.acl = 'unchecked';
-    } else if (/NTFS|mode is|owner|symlink|reparse|parent/i.test(msg)) {
-      row.baseline = 'acl_error';
-      row.acl = 'fail';
-      row.detail = msg;
-    } else {
-      row.baseline = 'invalid';
-      row.acl = 'ok';
-      row.detail = msg;
-    }
-  } else {
-    row.acl = 'ok';
-    const recorded = baseCheck.result && baseCheck.result.workspaceRoot;
-    row.workspaceRoot = recorded || null;
-    if (
-      expectedWorkspaceRoot &&
-      recorded &&
-      path.resolve(recorded).toLowerCase() !== path.resolve(expectedWorkspaceRoot).toLowerCase()
-    ) {
-      row.baseline = 'workspace_mismatch';
-      row.detail = `recorded=${recorded}`;
-    } else {
-      const intCheck = silenceStderr(() =>
-        assertIntegrity(configDir, expectedWorkspaceRoot || recorded, desc, {
-          expectedBaseline: baseCheck.result,
-        }),
-      );
-      if (intCheck.error) {
-        row.baseline = 'mismatch';
-        row.detail = String(intCheck.error.message || intCheck.error);
-      } else {
-        row.baseline = 'ok';
-      }
+  let preloadedBaseline = null;
+  let preloadedEnv = null;
+  if (
+    IS_WIN &&
+    fs.existsSync(path.join(configDir, 'baseline', 'active.json')) &&
+    fs.existsSync(path.join(configDir, envFileName(desc)))
+  ) {
+    const batched = silenceStderr(() => readBaselineAndEnvBatchedWin(configDir, desc));
+    if (!batched.error && batched.result) {
+      preloadedBaseline = batched.result.expectedBaseline;
+      preloadedEnv = batched.result.fileEnv;
     }
   }
 
-  const envPath = path.join(configDir, envFileName(desc));
-  if (!fs.existsSync(envPath)) {
-    row.credentials = 'missing';
-    return row;
-  }
-
-  const envCheck = silenceStderr(() => readEnvFile(configDir, desc));
-  if (envCheck.error) {
-    const msg = String(envCheck.error.message || envCheck.error);
-    row.acl = 'fail';
-    row.credentials = 'acl_error';
-    row.detail = msg;
-    return row;
-  }
-  const fileEnv = envCheck.result || {};
-  const req = requiredVars(desc.envPrefix);
-  const missing = req.filter((k) => !fileEnv[k] || String(fileEnv[k]).trim() === '');
-  if (missing.length) {
-    row.credentials = 'incomplete';
-    return row;
-  }
-  if (req.some((k) => isPlaceholderValue(fileEnv[k]))) {
-    row.credentials = 'placeholder';
-    return row;
-  }
-  const expKey = `${normalizePrefix(desc.envPrefix)}_SECRET_EXPIRES`;
-  const ms = Date.parse(String(fileEnv[expKey]).trim());
-  if (Number.isNaN(ms)) {
-    row.credentials = 'malformed_expiry';
-    return row;
-  }
-  const days = Math.floor((ms - Date.now()) / (86400 * 1000));
-  row.expiresInDays = days;
-  if (ms <= Date.now()) {
-    row.credentials = 'expired';
-  } else if (days <= EXPIRY_WARN_DAYS) {
-    row.credentials = 'expiring_soon';
-  } else {
-    row.credentials = 'provisioned';
-  }
+  inspectBaseline(row, { configDir, desc, expectedWorkspaceRoot, preloadedBaseline, cache });
+  inspectCredentials(row, { configDir, desc, preloadedEnv });
   return row;
 }
 
@@ -157,8 +181,9 @@ export function collectAllStatuses({
   configRoot = path.join(os.userInfo().homedir, '.config'),
   expectedWorkspaceRoot = WORKSPACE_ROOT,
 } = {}) {
+  const cache = new Map();
   return WORKLOADS.map((workload) =>
-    inspectWorkload({ workload, configRoot, expectedWorkspaceRoot }),
+    inspectWorkload({ workload, configRoot, expectedWorkspaceRoot, cache }),
   );
 }
 

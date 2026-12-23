@@ -1,8 +1,4 @@
-/**
- * m365-mcp-gate-lib.mjs — shared cross-platform gate helpers and unified v2 gate runner.
- * No production constants. Supports POSIX and Windows 11.
- */
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,9 +12,11 @@ import {
   normalizePrefix,
   readActiveBaseline,
   readEnvFile,
-  resolveValidatedSystemRoot,
+  runEncodedPowerShell,
   runLauncher,
   serverPaths,
+  sha256File,
+  stripExtendedPrefix,
 } from './m365-mcp-launch-core.mjs';
 
 export const HYGIENE_SKIP_DIR_NAMES = Object.freeze([
@@ -76,33 +74,12 @@ const WIN_LOCK_PS_ENCODED = Buffer.from(WIN_LOCK_PS_SCRIPT, 'utf16le').toString(
 
 export function lockWindowsBatch(items) {
   if (!IS_WIN || !Array.isArray(items) || items.length === 0) return;
-  const systemRoot = resolveValidatedSystemRoot(process.env);
-  const system32 = path.join(systemRoot, 'System32');
-  const psDir = path.join(system32, 'WindowsPowerShell', 'v1.0');
-  const psExe = path.join(psDir, 'powershell.exe');
   const lines = items.map((item) => {
     const abs = path.resolve(item.path);
     const b64 = Buffer.from(abs, 'utf8').toString('base64');
     return `${b64}|${item.kind === 'dir' ? 'dir' : 'file'}`;
   });
-  execFileSync(
-    psExe,
-    ['-NoProfile', '-NonInteractive', '-NoLogo', '-EncodedCommand', WIN_LOCK_PS_ENCODED],
-    {
-      input: lines.join('\n') + '\n',
-      encoding: 'utf8',
-      windowsHide: true,
-      cwd: system32,
-      env: {
-        SYSTEMROOT: systemRoot,
-        WINDIR: systemRoot,
-        PATH: `${system32};${psDir}`,
-        PSModulePath: path.join(psDir, 'Modules'),
-        PATHEXT: '.EXE',
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
-  );
+  runEncodedPowerShell(WIN_LOCK_PS_ENCODED, lines.join('\n') + '\n');
 }
 
 export function lockWindowsPath(targetPath, kind = 'file') {
@@ -220,9 +197,10 @@ export function setsEqual(a, b) {
   return true;
 }
 
-export function appendHistory(baselineDir, event) {
+export function appendHistory(baselineDir, event, { lockDir = true } = {}) {
   const p = path.join(baselineDir, 'history.ndjson');
-  chmodDir700(baselineDir);
+  if (lockDir) chmodDir700(baselineDir);
+  else fs.mkdirSync(baselineDir, { recursive: true, mode: 0o700 });
   clearReadOnlyIfNotReparseWin(p);
   fs.appendFileSync(p, JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n');
   if (!IS_WIN) {
@@ -507,12 +485,6 @@ export function defaultHygieneSurfaces({
   return [...surfaces, ...extraSurfaces];
 }
 
-function sha256File(filePath) {
-  const hash = createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
-}
-
 function sha256Symlink(filePath) {
   const target = fs.readlinkSync(filePath);
   return createHash('sha256').update('symlink:' + target).digest('hex');
@@ -743,11 +715,28 @@ export function applySharedConfirm({
   };
 }
 
+export function evaluateProbeMatrix(probeMatrix, byTarget, messages) {
+  return probeMatrix.map((probe) => {
+    const value = byTarget[probe.target];
+    const missing = probe.target !== 'none' && (!value || String(value).trim() === '');
+    const spec = {
+      tool: probe.tool,
+      bounded: probe.bounded === true,
+      kind: probe.kind,
+      expectedId: probe.kind === 'single' ? value : undefined,
+      targetPresent: !missing,
+    };
+    const message = messages && messages[probe.tool];
+    const verdict = evaluateProbe(spec, missing ? null : message);
+    return { tool: probe.tool, ...verdict };
+  });
+}
+
 export function writeCandidate(baselineDir, candidate) {
   chmodDir700(baselineDir);
   const candidatePath = path.join(baselineDir, 'candidate.json');
   atomicWriteFile(candidatePath, JSON.stringify({ ...candidate, state: 'candidate' }, null, 2), 0o600);
-  appendHistory(baselineDir, { event: 'candidate' });
+  appendHistory(baselineDir, { event: 'candidate' }, { lockDir: false });
   return candidatePath;
 }
 
@@ -757,9 +746,14 @@ export function promoteBaseline({
   candidate,
   installFiles = [],
   reason = '',
+  extraLockTargets = [],
 }) {
-  chmodDir700(baselineDir);
-  chmodDir700(binDir);
+  fs.mkdirSync(baselineDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  if (!IS_WIN) {
+    fs.chmodSync(baselineDir, 0o700);
+    fs.chmodSync(binDir, 0o700);
+  }
   const activePath = path.join(baselineDir, 'active.json');
   if (fs.existsSync(activePath)) {
     atomicWriteFile(path.join(baselineDir, 'previous.json'), fs.readFileSync(activePath), 0o600);
@@ -774,14 +768,17 @@ export function promoteBaseline({
   for (const item of installFiles) {
     atomicWriteFile(path.join(binDir, item.name), fs.readFileSync(item.src), 0o500);
   }
+  appendHistory(baselineDir, { event: 'promote', ...(reason ? { reason } : {}) }, { lockDir: false });
   if (IS_WIN) {
     const lockTargets = [
+      ...extraLockTargets,
+      { path: baselineDir, kind: 'dir' },
+      { path: binDir, kind: 'dir' },
       { path: activePath, kind: 'file' },
       ...installFiles.map((item) => ({ path: path.join(binDir, item.name), kind: 'file' })),
     ];
     lockWindowsBatch(lockTargets);
   }
-  appendHistory(baselineDir, { event: 'promote', ...(reason ? { reason } : {}) });
   return { activePath, binDir };
 }
 
@@ -802,10 +799,13 @@ export function rollbackLaterPromotion({ baselineDir, binDir, installNames = [] 
       restored.push(dest);
     }
   }
+  appendHistory(baselineDir, { event: 'rollback_later_promotion', restored }, { lockDir: false });
   if (IS_WIN) {
-    lockWindowsBatch(restored.map((p) => ({ path: p, kind: 'file' })));
+    lockWindowsBatch([
+      { path: baselineDir, kind: 'dir' },
+      ...restored.map((p) => ({ path: p, kind: 'file' })),
+    ]);
   }
-  appendHistory(baselineDir, { event: 'rollback_later_promotion', restored });
   return { kind: 'later-promotion', restored };
 }
 
@@ -827,10 +827,6 @@ export function rollbackFirstPromotion({ baselineDir, binDir, installNames = [] 
   }
   appendHistory(baselineDir, { event: 'rollback_first_promotion', removed });
   return { kind: 'first-promotion', removed };
-}
-
-function stripExtendedPrefix(p) {
-  return typeof p === 'string' && p.startsWith('\\\\?\\') ? p.slice(4) : p;
 }
 
 function canonicalizeWithExistingAncestor(targetPath) {
@@ -950,6 +946,43 @@ function verifyInstalledLauncherStdio({ configDir, descriptor, expectedServerNam
     const notif = { jsonrpc: '2.0', method: 'notifications/initialized' };
     const listReq = { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} };
 
+    const handleJsonRpcLine = (line) => {
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        cleanup();
+        reject(new Error(`non-JSON stdout from launcher: ${line}`));
+        return true;
+      }
+      if (msg.id === 1 && stage === 'init') {
+        const info = (msg.result && (msg.result.serverInfo || msg.result.server_info)) || {};
+        if (expectedServerName && info.name !== expectedServerName) {
+          cleanup();
+          reject(new Error(`unexpected serverInfo.name: ${info.name} != ${expectedServerName}`));
+          return true;
+        }
+        stage = 'tools';
+        child.stdin.write(`${JSON.stringify(notif)}\n${JSON.stringify(listReq)}\n`);
+        return false;
+      }
+      if (msg.id === 2 && stage === 'tools') {
+        const tools = (msg.result && msg.result.tools) || [];
+        cleanup();
+        if (expectedToolCount != null && tools.length !== expectedToolCount) {
+          reject(new Error(`tool count mismatch: ${tools.length} != ${expectedToolCount}`));
+          return true;
+        }
+        if (stderrBuf.includes(fixtureEnv[`${normalizePrefix(descriptor.envPrefix)}_CLIENT_SECRET`])) {
+          reject(new Error('fixture secret leaked to stderr'));
+          return true;
+        }
+        resolve({ ok: true, toolCount: tools.length });
+        return true;
+      }
+      return false;
+    };
+
     child.stderr.on('data', (d) => {
       stderrBuf += d.toString();
     });
@@ -964,37 +997,7 @@ function verifyInstalledLauncherStdio({ configDir, descriptor, expectedServerNam
         const line = stdoutBuf.slice(0, idx).trim();
         stdoutBuf = stdoutBuf.slice(idx + 1);
         if (!line) continue;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch (err) {
-          cleanup();
-          reject(new Error(`non-JSON stdout from launcher: ${line}`));
-          return;
-        }
-        if (msg.id === 1 && stage === 'init') {
-          const info = (msg.result && (msg.result.serverInfo || msg.result.server_info)) || {};
-          if (expectedServerName && info.name !== expectedServerName) {
-            cleanup();
-            reject(new Error(`unexpected serverInfo.name: ${info.name} != ${expectedServerName}`));
-            return;
-          }
-          stage = 'tools';
-          child.stdin.write(`${JSON.stringify(notif)}\n${JSON.stringify(listReq)}\n`);
-        } else if (msg.id === 2 && stage === 'tools') {
-          const tools = (msg.result && msg.result.tools) || [];
-          cleanup();
-          if (expectedToolCount != null && tools.length !== expectedToolCount) {
-            reject(new Error(`tool count mismatch: ${tools.length} != ${expectedToolCount}`));
-            return;
-          }
-          if (stderrBuf.includes(fixtureEnv[`${normalizePrefix(descriptor.envPrefix)}_CLIENT_SECRET`])) {
-            reject(new Error('fixture secret leaked to stderr'));
-            return;
-          }
-          resolve({ ok: true, toolCount: tools.length });
-          return;
-        }
+        if (handleJsonRpcLine(line)) return;
       }
     });
     child.stdin.write(`${JSON.stringify(initReq)}\n`);
@@ -1058,6 +1061,7 @@ export function createWorkloadGate({
     workspaceRoot: wsRoot = workspaceRoot,
     rebaseline = false,
     reason = '',
+    manifest: precomputedManifest = null,
   } = {}) {
     if (!configDir) throw new Error('install requires a config dir');
     const baselineDir = path.join(configDir, 'baseline');
@@ -1069,9 +1073,14 @@ export function createWorkloadGate({
     if (rebaseline && !String(reason || '').trim()) {
       throw new Error('rebaseline requires --reason');
     }
-    chmodDir700(configDir);
-    const manifest = computeIntegrityManifest(wsRoot, descriptor);
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    if (!IS_WIN) fs.chmodSync(configDir, 0o700);
+    const manifest = precomputedManifest
+      ? { ...precomputedManifest }
+      : computeIntegrityManifest(wsRoot, descriptor);
     manifest.workspaceRoot = path.resolve(wsRoot);
+    const templatePath = path.join(configDir, `${descriptor.envFileName}.template`);
+    atomicWriteFile(templatePath, templateEnvText(descriptor.envPrefix), 0o600);
     promoteBaseline({
       baselineDir,
       binDir,
@@ -1081,9 +1090,11 @@ export function createWorkloadGate({
         { name: coreName, src: path.join(wsRoot, descriptor.launchCoreRel || 'ops/m365-mcp-launch-core.mjs') },
       ],
       reason: String(reason || '').trim(),
+      extraLockTargets: [
+        { path: configDir, kind: 'dir' },
+        { path: templatePath, kind: 'file' },
+      ],
     });
-    const templatePath = path.join(configDir, `${descriptor.envFileName}.template`);
-    atomicWriteFile(templatePath, templateEnvText(descriptor.envPrefix), 0o600, { lockWin: IS_WIN });
     return manifest;
   }
 
@@ -1104,15 +1115,27 @@ export function createWorkloadGate({
 
     const setupRefusalDir = (name, envObj) => {
       const dir = path.join(configDir, name);
-      chmodDir700(dir);
       const bdir = path.join(dir, 'baseline');
-      chmodDir700(bdir);
-      atomicWriteFile(path.join(bdir, 'active.json'), JSON.stringify(manifest), 0o600, { lockWin: IS_WIN });
-      atomicWriteFile(path.join(dir, descriptor.envFileName), envText(envObj), 0o600, { lockWin: IS_WIN });
+      const activePath = path.join(bdir, 'active.json');
+      const envPath = path.join(dir, descriptor.envFileName);
+      fs.mkdirSync(bdir, { recursive: true, mode: 0o700 });
+      if (!IS_WIN) {
+        fs.chmodSync(dir, 0o700);
+        fs.chmodSync(bdir, 0o700);
+      }
+      atomicWriteFile(activePath, JSON.stringify(manifest), 0o600);
+      atomicWriteFile(envPath, envText(envObj), 0o600);
+      if (IS_WIN) {
+        lockWindowsBatch([
+          { path: dir, kind: 'dir' },
+          { path: bdir, kind: 'dir' },
+          { path: activePath, kind: 'file' },
+          { path: envPath, kind: 'file' },
+        ]);
+      }
       return dir;
     };
 
-    // 1. Expired secret refusal (uses synthetic non-placeholder values)
     const pastEnv = syntheticFixtureEnv(descriptor.envPrefix, {
       [`${normalizePrefix(descriptor.envPrefix)}_SECRET_EXPIRES`]: '2000-01-01T00:00:00Z',
     });
@@ -1132,7 +1155,6 @@ export function createWorkloadGate({
       throw new Error(`past expiry was not rejected cleanly: ${expired.error && expired.error.message}`);
     }
 
-    // 2. Placeholder credential refusal
     const placeholder = syntheticFixtureEnv(descriptor.envPrefix, {
       [`${normalizePrefix(descriptor.envPrefix)}_CLIENT_SECRET`]: 'YOUR_CLIENT_SECRET',
     });
@@ -1152,7 +1174,6 @@ export function createWorkloadGate({
       throw new Error(`placeholder secret was not rejected cleanly: ${ph.error && ph.error.message}`);
     }
 
-    // 3. Permissive mode / ACL refusal on POSIX (Windows ACL refusal is tested explicitly in unit tests)
     if (!IS_WIN) {
       const badDir = setupRefusalDir('refusal-bad-mode', syntheticFixtureEnv(descriptor.envPrefix));
       fs.chmodSync(path.join(badDir, descriptor.envFileName), 0o644);
@@ -1198,12 +1219,25 @@ export function createWorkloadGate({
         throw new Error(pytest.stdout || pytest.stderr || 'pytest failed');
       }
     }
-    installBaseline({ configDir: resolved, workspaceRoot: wsRoot, rebaseline: true, reason: 'stage1' });
+    const manifest = computeIntegrityManifest(wsRoot, descriptor);
+    installBaseline({
+      configDir: resolved,
+      workspaceRoot: wsRoot,
+      rebaseline: true,
+      reason: 'stage1',
+      manifest,
+    });
     if (runRefusal) runLauncherRefusals(resolved);
     let stdioResult = null;
     if (runStdio) {
       const stdioDir = path.join(resolved, 'stdio-fixture');
-      installBaseline({ configDir: stdioDir, workspaceRoot: wsRoot, rebaseline: true, reason: 'stage1-stdio' });
+      installBaseline({
+        configDir: stdioDir,
+        workspaceRoot: wsRoot,
+        rebaseline: true,
+        reason: 'stage1-stdio',
+        manifest,
+      });
       stdioResult = await verifyInstalledLauncherStdio({
         configDir: stdioDir,
         descriptor,
@@ -1234,7 +1268,7 @@ export function createWorkloadGate({
     if (!recorded || path.resolve(recorded).toLowerCase() !== path.resolve(wsRoot).toLowerCase()) {
       throw new Error('baseline workspaceRoot does not match the published checkout');
     }
-    assertIntegrity(configDir, wsRoot, descriptor);
+    assertIntegrity(configDir, wsRoot, descriptor, { expectedBaseline: baseline });
     const { python } = serverPaths(wsRoot, descriptor);
     return {
       ok: true,

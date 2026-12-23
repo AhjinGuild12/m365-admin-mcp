@@ -1,10 +1,7 @@
 #!/usr/bin/env node
-/**
- * teams-admin-mcp gate — thin wrapper delegating to the shared v2 gate runner.
- */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createWorkloadGate, evaluateProbe } from './m365-mcp-gate-lib.mjs';
+import { createWorkloadGate, evaluateProbeMatrix } from './m365-mcp-gate-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WORKSPACE_ROOT = path.resolve(HERE, '..');
@@ -40,24 +37,16 @@ export const PROBE_MATRIX = Object.freeze([
 ]);
 
 export function evaluateSmokeMatrix(targets, messages) {
-  const team = targets && targets.TEAMS_ADMIN_PROBE_TEAM_ID;
-  const channel = targets && targets.TEAMS_ADMIN_PROBE_CHANNEL_ID;
-  const user = targets && targets.TEAMS_ADMIN_PROBE_USER_ID;
-  const byTool = { team, channel, user, none: 'catalog' };
-  return PROBE_MATRIX.map((probe) => {
-    const value = byTool[probe.target];
-    const missing = probe.target !== 'none' && (!value || String(value).trim() === '');
-    const spec = {
-      tool: probe.tool,
-      bounded: probe.bounded === true,
-      kind: probe.kind,
-      expectedId: probe.kind === 'single' ? value : undefined,
-      targetPresent: !missing,
-    };
-    const message = messages && messages[probe.tool];
-    const verdict = evaluateProbe(spec, missing ? null : message);
-    return { tool: probe.tool, ...verdict };
-  });
+  return evaluateProbeMatrix(
+    PROBE_MATRIX,
+    {
+      team: targets && targets.TEAMS_ADMIN_PROBE_TEAM_ID,
+      channel: targets && targets.TEAMS_ADMIN_PROBE_CHANNEL_ID,
+      user: targets && targets.TEAMS_ADMIN_PROBE_USER_ID,
+      none: 'catalog',
+    },
+    messages,
+  );
 }
 
 const gate = createWorkloadGate({

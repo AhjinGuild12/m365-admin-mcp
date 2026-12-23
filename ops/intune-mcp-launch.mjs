@@ -2,7 +2,6 @@
 /**
  * intune-mcp-launch.mjs — fail-closed CLI. Zero arguments, zero environment inputs.
  * Home comes from the account database, never from HOME.
- * Workspace root comes from the active baseline, never from dirname(self).
  */
 import os from 'node:os';
 import path from 'node:path';

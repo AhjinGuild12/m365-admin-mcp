@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-/**
- * spo-admin-mcp gate — thin wrapper delegating to the shared v2 gate runner.
- */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createWorkloadGate } from './m365-mcp-gate-lib.mjs';

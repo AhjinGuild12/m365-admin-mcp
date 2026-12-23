@@ -1,10 +1,7 @@
 #!/usr/bin/env node
-/**
- * exchange-admin-mcp gate — thin wrapper delegating to the shared v2 gate runner.
- */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createWorkloadGate, evaluateProbe } from './m365-mcp-gate-lib.mjs';
+import { createWorkloadGate, evaluateProbeMatrix } from './m365-mcp-gate-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WORKSPACE_ROOT = path.resolve(HERE, '..');
@@ -42,35 +39,19 @@ export const PROBE_MATRIX = Object.freeze([
 ]);
 
 export function evaluateSmokeMatrix(targets, messages) {
-  const mailbox = targets && targets.EXO_PROBE_MAILBOX;
-  const room = targets && targets.EXO_PROBE_ROOM;
-  const roomList = targets && targets.EXO_PROBE_ROOM_LIST;
-  const group = targets && targets.EXO_PROBE_GROUP;
-  const dynamicGroup = targets && targets.EXO_PROBE_DYNAMIC_GROUP;
-  const trace = targets && targets.EXO_PROBE_TRACE;
-  const byTool = {
-    mailbox,
-    room,
-    room_list: roomList,
-    group,
-    dynamic_group: dynamicGroup,
-    trace,
-    none: 'catalog',
-  };
-  return PROBE_MATRIX.map((probe) => {
-    const value = byTool[probe.target];
-    const missing = probe.target !== 'none' && (!value || String(value).trim() === '');
-    const spec = {
-      tool: probe.tool,
-      bounded: probe.bounded === true,
-      kind: probe.kind,
-      expectedId: probe.kind === 'single' ? value : undefined,
-      targetPresent: !missing,
-    };
-    const message = messages && messages[probe.tool];
-    const verdict = evaluateProbe(spec, missing ? null : message);
-    return { tool: probe.tool, ...verdict };
-  });
+  return evaluateProbeMatrix(
+    PROBE_MATRIX,
+    {
+      mailbox: targets && targets.EXO_PROBE_MAILBOX,
+      room: targets && targets.EXO_PROBE_ROOM,
+      room_list: targets && targets.EXO_PROBE_ROOM_LIST,
+      group: targets && targets.EXO_PROBE_GROUP,
+      dynamic_group: targets && targets.EXO_PROBE_DYNAMIC_GROUP,
+      trace: targets && targets.EXO_PROBE_TRACE,
+      none: 'catalog',
+    },
+    messages,
+  );
 }
 
 const gate = createWorkloadGate({

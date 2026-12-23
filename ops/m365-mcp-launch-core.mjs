@@ -1,8 +1,3 @@
-/**
- * m365-mcp-launch-core.mjs — cross-platform (POSIX + Windows 11) fail-closed launcher core.
- * No production constants. Caller supplies descriptor {configDir, envPrefix,
- * packageDir, moduleName, ...}. Never logs credential values.
- */
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -173,7 +168,7 @@ function envLookupCaseInsensitive(envObj, name) {
   return undefined;
 }
 
-function stripExtendedPrefix(p) {
+export function stripExtendedPrefix(p) {
   return typeof p === 'string' && p.startsWith('\\\\?\\') ? p.slice(4) : p;
 }
 
@@ -274,15 +269,34 @@ export function resolveValidatedWindowsTemp(parentEnv = process.env, descriptor 
   die(`no verified local TEMP directory under account home: ${fallback}`, descriptor);
 }
 
+export function runEncodedPowerShell(encodedScript, stdinText, { descriptor = {}, parentEnv = process.env } = {}) {
+  const systemRoot = resolveValidatedSystemRoot(parentEnv, descriptor);
+  const system32 = path.join(systemRoot, 'System32');
+  const psDir = path.join(system32, 'WindowsPowerShell', 'v1.0');
+  const psExe = path.join(psDir, 'powershell.exe');
+  return execFileSync(
+    psExe,
+    ['-NoProfile', '-NonInteractive', '-NoLogo', '-EncodedCommand', encodedScript],
+    {
+      input: stdinText,
+      encoding: 'utf8',
+      windowsHide: true,
+      cwd: system32,
+      env: {
+        SYSTEMROOT: systemRoot,
+        WINDIR: systemRoot,
+        PATH: `${system32};${psDir}`,
+        PSModulePath: path.join(psDir, 'Modules'),
+        PATHEXT: '.EXE',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+}
+
 export function verifyWindowsSecurityBatch(targets, descriptor = {}, parentEnv = process.env) {
   if (!IS_WIN) return;
   if (!Array.isArray(targets) || targets.length === 0) return;
-
-  const systemRoot = resolveValidatedSystemRoot(parentEnv, descriptor);
-  const psExe = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const system32 = path.join(systemRoot, 'System32');
-  const psDir = path.join(system32, 'WindowsPowerShell', 'v1.0');
-  const psModules = path.join(psDir, 'Modules');
 
   const lines = [];
   for (const item of targets) {
@@ -295,24 +309,10 @@ export function verifyWindowsSecurityBatch(targets, descriptor = {}, parentEnv =
 
   let output = '';
   try {
-    output = execFileSync(
-      psExe,
-      ['-NoProfile', '-NonInteractive', '-NoLogo', '-EncodedCommand', WIN_VERIFY_PS_ENCODED],
-      {
-        input: lines.join('\n') + '\n',
-        encoding: 'utf8',
-        windowsHide: true,
-        cwd: system32,
-        env: {
-          SYSTEMROOT: systemRoot,
-          WINDIR: systemRoot,
-          PATH: `${system32};${psDir}`,
-          PSModulePath: psModules,
-          PATHEXT: '.EXE',
-        },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      },
-    );
+    output = runEncodedPowerShell(WIN_VERIFY_PS_ENCODED, lines.join('\n') + '\n', {
+      descriptor,
+      parentEnv,
+    });
   } catch (err) {
     const out = String((err && err.stdout) || '').trim();
     const errText = String((err && err.stderr) || '').trim();
@@ -430,21 +430,37 @@ function readAllFromFd(fd, sizeBigInt) {
   return buf.toString('utf8');
 }
 
+function assertVerifiedDirWin(
+  dirPath,
+  { missingMessage, symlinkMessage, notDirMessage, checkReparse = true },
+  descriptor,
+) {
+  let st;
+  try {
+    st = fs.lstatSync(dirPath, { bigint: true });
+  } catch {
+    die(missingMessage, descriptor);
+  }
+  if (st.isSymbolicLink()) die(symlinkMessage, descriptor);
+  if (!st.isDirectory()) die(notDirMessage, descriptor);
+  if (checkReparse) assertNoReparseFromRoot(dirPath, descriptor);
+}
+
 export function readEnvFile(configDir, descriptor = {}, parentEnv = process.env) {
   const name = envFileName({ ...descriptor, configDir });
   const envPath = path.join(configDir, name);
   const parentPath = configDir;
 
   if (IS_WIN) {
-    let parent;
-    try {
-      parent = fs.lstatSync(parentPath, { bigint: true });
-    } catch {
-      die(`missing env parent directory: ${parentPath}`, descriptor);
-    }
-    if (parent.isSymbolicLink()) die(`env parent is a symlink: ${parentPath}`, descriptor);
-    if (!parent.isDirectory()) die(`env parent is not a directory: ${parentPath}`, descriptor);
-    assertNoReparseFromRoot(parentPath, descriptor);
+    assertVerifiedDirWin(
+      parentPath,
+      {
+        missingMessage: `missing env parent directory: ${parentPath}`,
+        symlinkMessage: `env parent is a symlink: ${parentPath}`,
+        notDirMessage: `env parent is not a directory: ${parentPath}`,
+      },
+      descriptor,
+    );
 
     const { fd, fdStat } = openVerifiedRegularFileWin(envPath, ENV_SIZE_CAP, 'env file', descriptor);
     try {
@@ -572,7 +588,7 @@ export function buildChildEnv(fileEnv, parentEnv = process.env, descriptor = {})
   return child;
 }
 
-function sha256File(filePath) {
+export function sha256File(filePath) {
   const hash = createHash('sha256');
   hash.update(fs.readFileSync(filePath));
   return hash.digest('hex');
@@ -655,7 +671,7 @@ function isWritableByCurrentUser(dirPath) {
   }
 }
 
-function hashWindowsBasePython(venvDir, descriptor) {
+function hashWindowsBasePython(venvDir, descriptor, cache = null) {
   const cfgPath = path.join(venvDir, 'pyvenv.cfg');
   if (!fs.existsSync(cfgPath)) return null;
   const cfg = parsePyvenvCfg(cfgPath);
@@ -668,6 +684,10 @@ function hashWindowsBasePython(venvDir, descriptor) {
   if (!fs.existsSync(baseDirRaw)) return null;
 
   const baseDir = assertNoReparseFromRoot(baseDirRaw, descriptor);
+  const cacheKey = `winbase:${baseDir.toLowerCase()}`;
+  if (cache && cache.has(cacheKey)) {
+    return cache.get(cacheKey);
+  }
   const libDir = path.join(baseDir, 'Lib');
   for (const checkDir of [baseDir, libDir]) {
     if (!fs.existsSync(checkDir)) continue;
@@ -707,10 +727,20 @@ function hashWindowsBasePython(venvDir, descriptor) {
       walkHashed(libDir, 'Lib', baseFiles, new Set(['site-packages', '__pycache__', 'test']));
     }
   }
-  return { baseDir: baseDir.toLowerCase(), files: baseFiles };
+  const result = { baseDir: baseDir.toLowerCase(), files: baseFiles };
+  if (cache) cache.set(cacheKey, result);
+  return result;
 }
 
-export function computeIntegrityManifest(workspaceRoot, descriptor = {}) {
+function cachedSha256File(abs, cache) {
+  const key = `file:${IS_WIN ? abs.toLowerCase() : abs}`;
+  if (cache && cache.has(key)) return cache.get(key);
+  const digest = fs.existsSync(abs) && fs.statSync(abs).isFile() ? sha256File(abs) : null;
+  if (cache) cache.set(key, digest);
+  return digest;
+}
+
+export function computeIntegrityManifest(workspaceRoot, descriptor = {}, { cache = null } = {}) {
   const files = {};
   const packageDir = descriptor.packageDir || 'packages/unknown-mcp-server';
   const hasKernel = descriptor.kernelPackageDir !== null;
@@ -728,13 +758,20 @@ export function computeIntegrityManifest(workspaceRoot, descriptor = {}) {
   if (kernelDir) {
     const kernelRoot = path.join(workspaceRoot, kernelDir);
     const kernelSrc = path.join(kernelRoot, 'src', 'm365_mcp_kernel');
-    walkHashed(kernelSrc, normRel(path.relative(workspaceRoot, kernelSrc)), files, new Set(['__pycache__']));
+    const kernelKey = `tree:${IS_WIN ? kernelSrc.toLowerCase() : kernelSrc}`;
+    if (cache && cache.has(kernelKey)) {
+      Object.assign(files, cache.get(kernelKey));
+    } else {
+      const kernelFiles = {};
+      walkHashed(kernelSrc, normRel(path.relative(workspaceRoot, kernelSrc)), kernelFiles, new Set(['__pycache__']));
+      if (cache) cache.set(kernelKey, kernelFiles);
+      Object.assign(files, kernelFiles);
+    }
     manifestSingles.push(path.join(kernelRoot, 'pyproject.toml'));
   }
   for (const abs of manifestSingles) {
     const rel = normRel(path.relative(workspaceRoot, abs));
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) files[rel] = sha256File(abs);
-    else files[rel] = null;
+    files[rel] = cachedSha256File(abs, cache);
   }
 
   const venv = path.join(serverRoot, '.venv');
@@ -757,14 +794,14 @@ export function computeIntegrityManifest(workspaceRoot, descriptor = {}) {
       const real = stripExtendedPrefix(fs.realpathSync.native(p));
       interpreter[key] = {
         realPath: IS_WIN ? real.toLowerCase() : real,
-        hash: fs.statSync(real).isFile() ? sha256File(real) : null,
+        hash: cachedSha256File(real, cache),
       };
     } catch {
       interpreter[key] = { realPath: null, hash: null };
     }
   }
   if (IS_WIN) {
-    const baseInfo = hashWindowsBasePython(venv, descriptor);
+    const baseInfo = hashWindowsBasePython(venv, descriptor, cache);
     if (baseInfo) {
       interpreter.windowsBase = baseInfo;
     }
@@ -773,8 +810,7 @@ export function computeIntegrityManifest(workspaceRoot, descriptor = {}) {
   for (const rel of launcherRelativePaths(descriptor)) {
     const norm = normRel(rel);
     const abs = path.join(workspaceRoot, rel);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) files[norm] = sha256File(abs);
-    else files[norm] = null;
+    files[norm] = cachedSha256File(abs, cache);
   }
   return { files, interpreter };
 }
@@ -803,21 +839,29 @@ function parseBaselineJson(raw, descriptor) {
   }
 }
 
+function appendInstalledBinBatchTargets(batch, configDir, descriptor) {
+  const binInfo = installedBinTargets(configDir, descriptor);
+  if (!binInfo.exists) return;
+  batch.push({ path: binInfo.binDir, kind: 'dir', requireProtected: true });
+  for (const f of binInfo.files) {
+    batch.push({ path: f.abs, kind: 'file', requireProtected: false });
+  }
+}
+
 export function readActiveBaseline(configDir, descriptor = {}, parentEnv = process.env) {
   const baselineDir = path.join(configDir, 'baseline');
   const baselinePath = path.join(baselineDir, 'active.json');
 
   if (IS_WIN) {
-    let parent;
-    try {
-      parent = fs.lstatSync(baselineDir, { bigint: true });
-    } catch {
-      die('missing active baseline', descriptor);
-    }
-    if (parent.isSymbolicLink() || !parent.isDirectory()) {
-      die('baseline parent is not a real directory', descriptor);
-    }
-    assertNoReparseFromRoot(baselineDir, descriptor);
+    assertVerifiedDirWin(
+      baselineDir,
+      {
+        missingMessage: 'missing active baseline',
+        symlinkMessage: 'baseline parent is not a real directory',
+        notDirMessage: 'baseline parent is not a real directory',
+      },
+      descriptor,
+    );
     const { fd, fdStat } = openVerifiedRegularFileWin(
       baselinePath,
       BASELINE_SIZE_CAP,
@@ -830,13 +874,7 @@ export function readActiveBaseline(configDir, descriptor = {}, parentEnv = proce
         { path: baselineDir, kind: 'dir', requireProtected: true },
         { path: baselinePath, kind: 'file', requireProtected: false },
       ];
-      const binInfo = installedBinTargets(configDir, descriptor);
-      if (binInfo.exists) {
-        batch.push({ path: binInfo.binDir, kind: 'dir', requireProtected: true });
-        for (const f of binInfo.files) {
-          batch.push({ path: f.abs, kind: 'file', requireProtected: false });
-        }
-      }
+      appendInstalledBinBatchTargets(batch, configDir, descriptor);
       verifyWindowsSecurityBatch(batch, descriptor, parentEnv);
       assertFdMatchesPathPostAclWin(baselinePath, fdStat, 'active baseline', descriptor);
       return parseBaselineJson(readAllFromFd(fd, fdStat.size), descriptor);
@@ -902,13 +940,13 @@ export function assertIntegrity(
   configDir,
   workspaceRoot,
   descriptor = {},
-  { expectedBaseline = null, parentEnv = process.env } = {},
+  { expectedBaseline = null, parentEnv = process.env, cache = null } = {},
 ) {
   const expected = expectedBaseline || readActiveBaseline(configDir, descriptor, parentEnv);
   const root = workspaceRoot || expected.workspaceRoot;
   if (!root) die('missing workspace root', descriptor);
   assertInstalledBinMatchesBaseline(configDir, expected, descriptor);
-  const actual = computeIntegrityManifest(root, descriptor);
+  const actual = computeIntegrityManifest(root, descriptor, { cache });
   if (stable(expected.files) !== stable(actual.files)) {
     die('integrity mismatch (source, lockfile, or venv)', descriptor);
   }
@@ -966,30 +1004,30 @@ export function spawnServer({
   return child;
 }
 
-function readBaselineAndEnvBatchedWin(configDir, descriptor, parentEnv) {
+export function readBaselineAndEnvBatchedWin(configDir, descriptor, parentEnv = process.env) {
   const baselineDir = path.join(configDir, 'baseline');
   const baselinePath = path.join(baselineDir, 'active.json');
   const envPath = path.join(configDir, envFileName({ ...descriptor, configDir }));
 
-  let parent;
-  try {
-    parent = fs.lstatSync(configDir, { bigint: true });
-  } catch {
-    die(`missing env parent directory: ${configDir}`, descriptor);
-  }
-  if (parent.isSymbolicLink()) die(`env parent is a symlink: ${configDir}`, descriptor);
-  if (!parent.isDirectory()) die(`env parent is not a directory: ${configDir}`, descriptor);
-  assertNoReparseFromRoot(configDir, descriptor);
-
-  let bParent;
-  try {
-    bParent = fs.lstatSync(baselineDir, { bigint: true });
-  } catch {
-    die('missing active baseline', descriptor);
-  }
-  if (bParent.isSymbolicLink() || !bParent.isDirectory()) {
-    die('baseline parent is not a real directory', descriptor);
-  }
+  assertVerifiedDirWin(
+    configDir,
+    {
+      missingMessage: `missing env parent directory: ${configDir}`,
+      symlinkMessage: `env parent is a symlink: ${configDir}`,
+      notDirMessage: `env parent is not a directory: ${configDir}`,
+    },
+    descriptor,
+  );
+  assertVerifiedDirWin(
+    baselineDir,
+    {
+      missingMessage: 'missing active baseline',
+      symlinkMessage: 'baseline parent is not a real directory',
+      notDirMessage: 'baseline parent is not a real directory',
+      checkReparse: false,
+    },
+    descriptor,
+  );
 
   const activeHandle = openVerifiedRegularFileWin(
     baselinePath,
@@ -1006,13 +1044,7 @@ function readBaselineAndEnvBatchedWin(configDir, descriptor, parentEnv) {
       { path: baselinePath, kind: 'file', requireProtected: false },
       { path: envPath, kind: 'file', requireProtected: false },
     ];
-    const binInfo = installedBinTargets(configDir, descriptor);
-    if (binInfo.exists) {
-      batch.push({ path: binInfo.binDir, kind: 'dir', requireProtected: true });
-      for (const f of binInfo.files) {
-        batch.push({ path: f.abs, kind: 'file', requireProtected: false });
-      }
-    }
+    appendInstalledBinBatchTargets(batch, configDir, descriptor);
     verifyWindowsSecurityBatch(batch, descriptor, parentEnv);
     assertFdMatchesPathPostAclWin(baselinePath, activeHandle.fdStat, 'active baseline', descriptor);
     assertFdMatchesPathPostAclWin(envPath, envHandle.fdStat, 'env file', descriptor);
