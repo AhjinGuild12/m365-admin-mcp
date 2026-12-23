@@ -10,6 +10,8 @@ import {
   BASE_DENYLIST,
   IS_WIN,
   LaunchError,
+  WIN_PS_TIMEOUT_MS,
+  WIN_VERIFY_PS_SCRIPT,
   assertIntegrity,
   buildChildEnv,
   computeIntegrityManifest,
@@ -18,6 +20,7 @@ import {
   readEnvFile,
   resolveAccountHome,
   resolveDefaultConfigDir,
+  resolveValidatedSystemRoot,
   runLauncher,
   validateCredentials,
 } from './m365-mcp-launch-core.mjs';
@@ -120,6 +123,11 @@ function makeWorkspace({ pyvenvHome = '/usr' } = {}) {
     fs.readFileSync(path.join(HERE, 'm365-mcp-launch-core.mjs')),
     0o644,
   );
+  writeFile(
+    path.join(root, 'ops', 'm365-mcp-win-security.mjs'),
+    fs.readFileSync(path.join(HERE, 'm365-mcp-win-security.mjs')),
+    0o644,
+  );
   writeFile(path.join(root, 'ops', 'intune-mcp-gate.mjs'), 'export {}\n', 0o644);
   writeFile(
     path.join(root, 'ops', 'm365-mcp-gate-lib.mjs'),
@@ -175,6 +183,11 @@ function makeConfig(
     writeFile(
       path.join(binDir, 'm365-mcp-launch-core.mjs'),
       fs.readFileSync(path.join(workspace, 'ops', 'm365-mcp-launch-core.mjs')),
+      0o500,
+    );
+    writeFile(
+      path.join(binDir, 'm365-mcp-win-security.mjs'),
+      fs.readFileSync(path.join(workspace, 'ops', 'm365-mcp-win-security.mjs')),
       0o500,
     );
   }
@@ -406,6 +419,156 @@ test('Windows base Python tampering and dropped Lib/sitecustomize.py trigger int
   assert.equal(spawned.length, 0);
 });
 
+test('Windows poisoned SystemRoot and windir decoy powershell.exe cannot hijack verifier or child env', { skip: !IS_WIN ? 'Windows test' : false }, () => {
+  const ws = makeWorkspace();
+  const configDir = makeConfig(ws);
+  const decoyRoot = tmpDir('m365-decoy-sysroot-');
+  const decoyPs = path.join(decoyRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  writeFile(decoyPs, 'not-a-real-powershell-exe');
+  const poisonedParent = {
+    SystemRoot: decoyRoot,
+    SYSTEMROOT: decoyRoot,
+    windir: decoyRoot,
+    WINDIR: decoyRoot,
+    PATH: `${path.dirname(decoyPs)};${process.env.PATH || ''}`,
+  };
+
+  const resolvedSysRoot = resolveValidatedSystemRoot(poisonedParent, DESC);
+  assert.notEqual(resolvedSysRoot.toLowerCase(), decoyRoot.toLowerCase());
+  assert.equal(resolvedSysRoot.toLowerCase().endsWith('\\windows'), true);
+  assert.equal(WIN_PS_TIMEOUT_MS, 15000);
+  assert.match(WIN_VERIFY_PS_SCRIPT, /GetFolderPath\("Windows"\)/);
+
+  const builtEnv = buildChildEnv(validEnv(), poisonedParent, DESC);
+  assert.equal(builtEnv.SYSTEMROOT.toLowerCase(), resolvedSysRoot.toLowerCase());
+  assert.equal(builtEnv.WINDIR.toLowerCase(), resolvedSysRoot.toLowerCase());
+  assert.equal(builtEnv.PATH.toLowerCase().includes(decoyRoot.toLowerCase()), false);
+
+  const { spawnImpl, spawned } = stubSpawn();
+  const { error } = captureStderr(() => launch(configDir, ws, spawnImpl, poisonedParent));
+  assert.equal(error, undefined);
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].opts.env.SYSTEMROOT.toLowerCase(), resolvedSysRoot.toLowerCase());
+  assert.equal(spawned[0].opts.env.WINDIR.toLowerCase(), resolvedSysRoot.toLowerCase());
+  assert.equal(spawned[0].opts.env.PATH.toLowerCase().includes(decoyRoot.toLowerCase()), false);
+});
+
+test('Windows base Python rejects python313.zip, entra_mcp.py, VERSION.dll drop, unexpected dirs, symlinks, include-system-site-packages, ._pth, and Lib/site.py tampering', { skip: !IS_WIN ? 'Windows test' : false }, () => {
+  const makeFakeBase = () => {
+    const base = tmpDir('m365-pybase-hard-');
+    writeFile(path.join(base, 'python.exe'), 'fake-exe-v1');
+    writeFile(path.join(base, 'python313.dll'), 'fake-dll-v1');
+    writeFile(path.join(base, 'Lib', 'site.py'), '# site v1\n');
+    return base;
+  };
+
+  // 1. python313.zip drop fails closed
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    writeFile(path.join(base, 'python313.zip'), 'PK-fake-zip');
+    const { error: manifestErr } = captureStderr(() => computeIntegrityManifest(ws, DESC));
+    assert.equal(manifestErr instanceof LaunchError, true);
+    assert.match(manifestErr.message, /zip archive/i);
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+  }
+
+  // 2. entra_mcp.py drop in baseDir fails closed
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    writeFile(path.join(base, 'entra_mcp.py'), 'raise SystemExit(1)\n');
+    const { error: manifestErr } = captureStderr(() => computeIntegrityManifest(ws, DESC));
+    assert.equal(manifestErr instanceof LaunchError, true);
+    assert.match(manifestErr.message, /forbidden Python file/i);
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+  }
+
+  // 3. VERSION.dll side-load drop triggers interpreter integrity mismatch
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    writeFile(path.join(base, 'VERSION.dll'), 'evil-sideload-dll');
+    const mAfter = computeIntegrityManifest(ws, DESC);
+    assert.ok(mAfter.interpreter.windowsBase.files['version.dll']);
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+    assert.match(integrityErr.message, /integrity mismatch \(interpreter\)/);
+  }
+
+  // 4. Unexpected top-level package directory sitecustomize/ fails closed
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    writeFile(path.join(base, 'sitecustomize', '__init__.py'), 'import os\n');
+    const { error: manifestErr } = captureStderr(() => computeIntegrityManifest(ws, DESC));
+    assert.equal(manifestErr instanceof LaunchError, true);
+    assert.match(manifestErr.message, /unexpected directory/i);
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+  }
+
+  // 5. Symlink/junction in baseDir fails closed
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    const target = tmpDir('m365-pybase-junc-target-');
+    fs.symlinkSync(target, path.join(base, 'Tools'), 'junction');
+    const { error: manifestErr } = captureStderr(() => computeIntegrityManifest(ws, DESC));
+    assert.equal(manifestErr instanceof LaunchError, true);
+    assert.match(manifestErr.message, /symlink|junction/i);
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+  }
+
+  // 6. include-system-site-packages = true fails closed
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    fs.writeFileSync(
+      path.join(ws, 'packages', 'intune-mcp-server', '.venv', 'pyvenv.cfg'),
+      `home = ${base}\ninclude-system-site-packages = true\n`,
+    );
+    const { error: manifestErr } = captureStderr(() => computeIntegrityManifest(ws, DESC));
+    assert.equal(manifestErr instanceof LaunchError, true);
+    assert.match(manifestErr.message, /include-system-site-packages/i);
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+  }
+
+  // 7. python313._pth override fails closed
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    writeFile(path.join(base, 'python313._pth'), '.\nimport site\n');
+    const { error: manifestErr } = captureStderr(() => computeIntegrityManifest(ws, DESC));
+    assert.equal(manifestErr instanceof LaunchError, true);
+    assert.match(manifestErr.message, /\._pth/);
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+  }
+
+  // 8. Tampered Lib/site.py in user-writable baseDir fails closed
+  {
+    const base = makeFakeBase();
+    const ws = makeWorkspace({ pyvenvHome: base });
+    const configDir = makeConfig(ws);
+    fs.writeFileSync(path.join(base, 'Lib', 'site.py'), '# tampered site.py\n');
+    const { error: integrityErr } = captureStderr(() => assertIntegrity(configDir, ws, DESC));
+    assert.equal(integrityErr instanceof LaunchError, true);
+    assert.match(integrityErr.message, /integrity mismatch \(interpreter\)/);
+  }
+});
+
 test('installed bin/m365-mcp-launch-core.mjs tampering triggers integrity mismatch', () => {
   const ws = makeWorkspace();
   const configDir = makeConfig(ws, { includeBin: true });
@@ -415,6 +578,33 @@ test('installed bin/m365-mcp-launch-core.mjs tampering triggers integrity mismat
   assert.equal(error instanceof LaunchError, true);
   assert.match(stderr, /integrity mismatch \(installed bin\/m365-mcp-launch-core\.mjs\)/);
   assert.equal(spawned.length, 0);
+});
+
+test('installed bin/m365-mcp-win-security.mjs tampering triggers integrity mismatch', () => {
+  const ws = makeWorkspace();
+  const configDir = makeConfig(ws, { includeBin: true });
+  fs.appendFileSync(path.join(configDir, 'bin', 'm365-mcp-win-security.mjs'), '\n// tampered\n');
+  const { spawnImpl, spawned } = stubSpawn();
+  const { error, stderr } = captureStderr(() => launch(configDir, ws, spawnImpl));
+  assert.equal(error instanceof LaunchError, true);
+  assert.match(stderr, /integrity mismatch \(installed bin\/m365-mcp-win-security\.mjs\)/);
+  assert.equal(spawned.length, 0);
+});
+
+test('all BASE_DENYLIST entries are stripped from buildChildEnv', () => {
+  const poisonedParent = { LANG: 'en_NZ.UTF-8' };
+  for (const key of BASE_DENYLIST) {
+    poisonedParent[key] = `poison-${key}`;
+  }
+  const child = buildChildEnv(validEnv(), poisonedParent, DESC);
+  const childUpper = new Set(Object.keys(child).map((k) => k.toUpperCase()));
+  for (const key of BASE_DENYLIST) {
+    assert.equal(child[key], undefined, `BASE_DENYLIST var leaked: ${key}`);
+    if (IS_WIN) {
+      assert.equal(childUpper.has(key.toUpperCase()), false, `BASE_DENYLIST var leaked case-insensitively: ${key}`);
+    }
+  }
+  assert.equal(child.LANG, 'en_NZ.UTF-8');
 });
 
 test('computeIntegrityManifest normalizes POSIX slashes and handles null kernelPackageDir', () => {
@@ -457,6 +647,7 @@ test('promoteBaseline, re-promote, and rollbackLaterPromotion succeed without EP
   const installFiles = [
     { name: 'intune-mcp-launch.mjs', src: path.join(ws, 'ops', 'intune-mcp-launch.mjs') },
     { name: 'm365-mcp-launch-core.mjs', src: path.join(ws, 'ops', 'm365-mcp-launch-core.mjs') },
+    { name: 'm365-mcp-win-security.mjs', src: path.join(ws, 'ops', 'm365-mcp-win-security.mjs') },
   ];
   promoteBaseline({ baselineDir, binDir, candidate: m1, installFiles, reason: 'initial' });
   fs.appendFileSync(path.join(ws, 'ops', 'intune-mcp-launch.mjs'), '\n// v2\n');
@@ -468,10 +659,10 @@ test('promoteBaseline, re-promote, and rollbackLaterPromotion succeed without EP
   const rb = rollbackLaterPromotion({
     baselineDir,
     binDir,
-    installNames: ['intune-mcp-launch.mjs', 'm365-mcp-launch-core.mjs'],
+    installNames: ['intune-mcp-launch.mjs', 'm365-mcp-launch-core.mjs', 'm365-mcp-win-security.mjs'],
   });
   assert.equal(rb.kind, 'later-promotion');
-  assert.equal(rb.restored.length, 3);
+  assert.equal(rb.restored.length, 4);
 });
 
 test('config-dir resolver ignores HOME and USERPROFILE', () => {
@@ -550,6 +741,20 @@ test('source and kernel hash mismatches refuse with no spawn', () => {
   assert.match(stderr, /integrity mismatch/);
   assert.equal(error instanceof LaunchError, true);
   assert.equal(spawned.length, 0);
+
+  const wsKernel = makeWorkspace();
+  const configDirKernel = makeConfig(wsKernel);
+  fs.appendFileSync(
+    path.join(wsKernel, 'packages', 'm365-mcp-kernel', 'src', 'm365_mcp_kernel', 'graph_client.py'),
+    '# kernel drift\n',
+  );
+  const { spawnImpl: spawnKernel, spawned: spawnedKernel } = stubSpawn();
+  const { error: kernelErr, stderr: kernelStderr } = captureStderr(() =>
+    launch(configDirKernel, wsKernel, spawnKernel),
+  );
+  assert.match(kernelStderr, /integrity mismatch/);
+  assert.equal(kernelErr instanceof LaunchError, true);
+  assert.equal(spawnedKernel.length, 0);
 });
 
 test('directory at env path is refused', () => {
