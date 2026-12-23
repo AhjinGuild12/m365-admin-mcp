@@ -19,11 +19,11 @@ Microsoft Graph application grants:
 
 Office 365 Exchange Online application grant:
 
-- `Exchange.ManageAsAppV2`
+- `Exchange.AdminAPI.ManageAsApp` (replaced `Exchange.ManageAsAppV2` on Dec 1, 2026 for Worldwide tenants per MC1540345)
 
 Message trace also needs a service principal in the tenant for the first-party app id `8bd644d1-64a1-4d4b-ae52-2e0cbf64e373`. Provisioning can take hours. Calls return 401 until it completes. This app id is the only object id that belongs in this guide. Tenant ids and client ids stay `YOUR_*`.
 
-`Exchange.ManageAsAppV2` is a token scope. It is not a read-only lock. The lock is a custom Exchange role group whose roles contain exactly these six cmdlets:
+`Exchange.AdminAPI.ManageAsApp` is a token scope. It is not a read-only lock. The lock is a custom Exchange role group whose roles contain exactly these six cmdlets:
 
 - `Get-AcceptedDomain`
 - `Get-DistributionGroupMember`
@@ -242,13 +242,13 @@ Subjects, sender names, and group display names are attacker-influenceable text.
 
 ## Four grants
 
-Graph grants include Jan-approved `Calendars.Read` (2026-09-23) plus the three frozen Graph grants, and `Exchange.ManageAsAppV2`. Do not add further grants to make a probe pass without a plan change.
+Graph grants include Jan-approved `Calendars.Read` (2026-09-23) plus the three frozen Graph grants, and `Exchange.AdminAPI.ManageAsApp`. Do not add further grants to make a probe pass without a plan change.
 
 ## Phase B checklist
 
 The offline build stops here. Jan runs these steps, in order:
 
-1. Register the app. Consent the three Graph grants and `Exchange.ManageAsAppV2`. Provision the first-party service principal `8bd644d1-64a1-4d4b-ae52-2e0cbf64e373`.
+1. Register or reuse the app. Consent the Graph grants and `Exchange.AdminAPI.ManageAsApp`. Provision the first-party service principal `8bd644d1-64a1-4d4b-ae52-2e0cbf64e373`.
 2. Run the setup script above. On `PREFLIGHT:`, fix the collision or the parent-role gap and rerun. Do not run Cleanup. If writes already started, run Cleanup with the printed journal, then rerun setup.
 3. Confirm the service principal has zero Entra directory role assignments, exactly the four grants, and no delegated grants.
 4. Run Reconcile. It must print `RBAC RECONCILED`.

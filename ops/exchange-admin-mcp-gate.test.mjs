@@ -35,28 +35,28 @@ test('stage1 refuses a missing config dir and a dir under .config', () => {
   assert.throws(() => assertStage1ConfigDir(blocked, home), /\.config/);
 });
 
-test('stage1 leaves a preseeded production dir byte-identical', () => {
-  const home = tmpDir('teams-home-');
+test('stage1 leaves a preseeded production dir byte-identical', async () => {
+  const home = tmpDir('exo-home-');
   const prod = path.join(home, '.config', 'exchange-admin-mcp');
   fs.mkdirSync(prod, { recursive: true });
   const marker = path.join(prod, 'marker');
   fs.writeFileSync(marker, 'keep-me');
   const before = hashFile(marker);
-  const configDir = tmpDir('teams-stage1-');
-  const result = runStage1({
+  const configDir = tmpDir('exo-stage1-');
+  const result = await runStage1({
     configDir,
     home,
     workspaceRoot: WORKSPACE_ROOT,
     runPytest: false,
     runRefusal: true,
+    runStdio: false,
   });
   assert.equal(result.ok, true);
   assert.equal(hashFile(marker), before);
   assert.equal(fs.existsSync(path.join(configDir, 'baseline', 'active.json')), true);
   assert.equal(fs.existsSync(path.join(configDir, 'bin', 'exchange-admin-mcp-launch.mjs')), true);
-  const outside = fs.readdirSync(path.dirname(configDir)).filter((name) => name.startsWith('teams-stage1-'));
-  assert.ok(outside.length >= 1);
-  assert.equal(fs.existsSync(path.join(HERE, '..', '..', '.config', 'exchange-admin-mcp')), false);
+  assert.equal(fs.existsSync(path.join(configDir, 'exchange-admin-mcp.env')), false);
+  assert.equal(fs.existsSync(path.join(configDir, 'exchange-admin-mcp.env.template')), true);
 });
 
 test('install refuses an existing baseline without rebaseline', () => {

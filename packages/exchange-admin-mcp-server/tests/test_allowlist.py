@@ -34,7 +34,7 @@ def test_grants_are_exact() -> None:
         "Place.Read.All",
         "Reports.Read.All",
     )
-    assert EXO_GRANTS == ("Exchange.ManageAsAppV2",)
+    assert EXO_GRANTS == ("Exchange.AdminAPI.ManageAsApp",)
     joined = " ".join(GRAPH_GRANTS + EXO_GRANTS)
     assert "ReadWrite" not in joined
     assert "Directory." not in joined

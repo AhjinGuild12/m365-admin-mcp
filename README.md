@@ -243,6 +243,15 @@ If `python -m …` fails, check each package’s `pyproject.toml` / `__main__.py
 
 Hardened path (optional): use `ops/*-mcp-launch.mjs` after reading `ops/` and creating a local 0600 env file—still **your** secret, never committed.
 
+### Windows 11 hardened launcher install & Day-2 notes
+
+All five workloads (`entra-mcp`, `intune-mcp`, `spo-admin-mcp`, `teams-admin-mcp`, `exchange-admin-mcp`) share the unified v2 gate lifecycle on Windows 11 (`--stage1 --config-dir <temp>`, `--install`, `--install --rebaseline --reason "<reason>"`, `--rollback`, `--release-check`, `--hygiene`) plus the read-only health/expiry summary `node ops/m365-mcp-status.mjs`.
+
+- **Host invocation on Windows:** Windows `CreateProcess` does not expand `~` or execute `#!` shebangs on `.mjs` files. Point every MCP host at absolute `node.exe` (`C:\Program Files\nodejs\node.exe`) with `args: ["C:\\Users\\<user>\\.config\\<workload>-mcp\\bin\\<workload>-mcp-launch.mjs"]` and no `env` block. In Codex (`~/.codex/config.toml`), set `startup_timeout_sec = 30` so concurrent `.venv` integrity hashing completes comfortably under Windows Defender.
+- **No placeholder `.env` files:** `--install` creates locked `bin/` + `baseline/active.json` + `<workload>-mcp.env.template` only; launchers reject `YOUR_*` / `PLACEHOLDER` / `CHANGEME` values fail-closed.
+- **Same-user agent trust boundary:** Local owner-only NTFS ACLs isolate other Windows users and keep credentials out of host configs, logs, and git, but cannot stop a same-user coding agent running in permissive host modes (such as Claude Code `bypassPermissions` or Codex `sandbox_mode = danger-full-access`) from reading local files via shell commands. **Tenant-side least-privilege read-only RBAC** (GET-only Graph permissions and the 6-cmdlet `EXO RO MCP` Exchange role group) is the actual containment boundary against same-user agents.
+- **Secret rotation & Day-2 maintenance:** Always create/edit `.env` files **in place** from a **non-elevated** shell (avoid moving files from `%TEMP%` or running as Administrator, which changes NTFS owner/ACLs). Close all active MCP hosts (including quitting Claude Desktop from the Windows system tray) before `uv sync` so `.venv\**\*.pyd` files are unlocked. Run `node ops/m365-mcp-status.mjs` periodically to monitor expiry countdowns (GUI hosts hide 14-day `stderr` warnings). For rollbacks, revert git + `uv sync --frozen` before running `--rollback` on all affected workloads.
+
 ---
 
 ## Smoke checklist (after install)

@@ -12,7 +12,7 @@ const CLI = path.join(HERE, 'intune-mcp-launch.mjs');
 
 const DESC = {
   envPrefix: 'INTUNE',
-  otherPrefixes: ['SPO_ADMIN', 'TEAMS_ADMIN', 'EXO'],
+  otherPrefixes: ['ENTRA', 'SPO_ADMIN', 'TEAMS_ADMIN', 'EXO'],
 };
 
 test('CLI source never reads argv or env', () => {
@@ -23,7 +23,9 @@ test('CLI source never reads argv or env', () => {
   assert.equal(/process\.env/.test(src), false);
   assert.match(src, /runLauncher\(/);
   assert.match(src, /descriptor/);
+  assert.match(src, /packages\/intune-mcp-server/);
   assert.match(src, /intune_mcp/);
+  assert.match(src, /'ENTRA'/);
 });
 
 test('CLI is not executed by this file', () => {
