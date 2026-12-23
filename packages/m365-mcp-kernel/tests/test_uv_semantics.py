@@ -8,17 +8,19 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-UV = Path("/opt/homebrew/Cellar/uv/0.11.28/bin/uv")
+_WHICH_UV = shutil.which("uv")
+UV = Path(_WHICH_UV) if _WHICH_UV else Path("/opt/homebrew/Cellar/uv/0.11.28/bin/uv")
 CACHE = Path.home() / ".config" / "m365-mcp-kernel" / "uv-cache"
 
 pytestmark = pytest.mark.skipif(
     not (ROOT / "uv.lock").exists() or not UV.exists(),
-    reason="kernel uv.lock or pinned uv missing",
+    reason="kernel uv.lock or uv missing",
 )
 
 
@@ -27,8 +29,8 @@ def _run(args: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.Compl
 
 
 def _editable_present(venv: Path, name: str) -> bool:
-    site = next(venv.glob("lib/python*/site-packages"), None)
-    if site is None:
+    site = venv / "Lib" / "site-packages" if sys.platform == "win32" else next(venv.glob("lib/python*/site-packages"), None)
+    if site is None or not site.is_dir():
         return False
     direct = list(site.glob(f"{name}*.dist-info")) + list(site.glob(f"__editable__.{name}*.pth"))
     pth = list(site.glob("*.pth"))
@@ -87,13 +89,29 @@ m365-mcp-kernel = { path = "%s", editable = true }
     src.mkdir(parents=True)
     (src / "__init__.py").write_text("ok = True\n")
 
-    env = {
-        "PATH": "/usr/bin:/bin:/opt/homebrew/bin",
-        "LANG": "C",
-        "UV_CACHE_DIR": str(CACHE),
-        "HOME": str(tmp_path / "home"),
-    }
-    (tmp_path / "home").mkdir()
+    if sys.platform == "win32":
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        temp_dir = os.environ.get("TEMP") or str(tmp_path / "tmp")
+        Path(temp_dir).mkdir(parents=True, exist_ok=True)
+        env = {
+            "PATH": f"{UV.parent};{system_root}\\System32;{system_root}",
+            "SYSTEMROOT": system_root,
+            "WINDIR": system_root,
+            "USERPROFILE": str(Path.home()),
+            "LOCALAPPDATA": local_app_data,
+            "TEMP": temp_dir,
+            "TMP": temp_dir,
+            "UV_CACHE_DIR": str(CACHE),
+        }
+    else:
+        env = {
+            "PATH": f"{UV.parent}:/usr/bin:/bin:/opt/homebrew/bin",
+            "LANG": "C",
+            "UV_CACHE_DIR": str(CACHE),
+            "HOME": str(tmp_path / "home"),
+        }
+        (tmp_path / "home").mkdir()
 
     locked = _run([str(UV), "lock", "--no-build"], cwd=consumer, env=env)
     assert locked.returncode == 0, locked.stderr + locked.stdout
