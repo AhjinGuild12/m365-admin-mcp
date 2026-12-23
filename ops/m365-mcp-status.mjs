@@ -33,6 +33,23 @@ export const WORKLOADS = Object.freeze([
   { id: 'exchange-admin-ro', configDirName: 'exchange-admin-mcp', descriptor: EXO_DESC },
 ]);
 
+const ACL_ERROR_RE = /NTFS|mode is|owner|symlink|reparse|parent|EACCES|EPERM|cannot open|cannot stat/i;
+const MISSING_ERROR_RE = /missing (?:active baseline|env file|env parent directory|path component)/i;
+
+function lstatExists(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR');
+  }
+}
+
+function appendDetail(row, msg) {
+  if (!row.detail) row.detail = msg;
+  else if (!row.detail.includes(msg)) row.detail = `${row.detail}; ${msg}`;
+}
+
 function silenceStderr(fn) {
   const orig = process.stderr.write;
   process.stderr.write = () => true;
@@ -46,32 +63,45 @@ function silenceStderr(fn) {
 }
 
 function inspectBaseline(row, { configDir, desc, expectedWorkspaceRoot, preloadedBaseline, cache }) {
-  const baseCheck = preloadedBaseline
-    ? { result: preloadedBaseline, error: null }
-    : silenceStderr(() => readActiveBaseline(configDir, desc));
+  const baseCheck =
+    preloadedBaseline !== undefined
+      ? { result: preloadedBaseline, error: null }
+      : silenceStderr(() => readActiveBaseline(configDir, desc));
   if (baseCheck.error) {
     const msg = String(baseCheck.error.message || baseCheck.error);
     if (/missing active baseline/i.test(msg)) {
       row.baseline = 'missing';
       row.acl = 'unchecked';
-    } else if (/NTFS|mode is|owner|symlink|reparse|parent/i.test(msg)) {
+    } else if (ACL_ERROR_RE.test(msg)) {
       row.baseline = 'acl_error';
       row.acl = 'fail';
-      row.detail = msg;
-    } else {
+      appendDetail(row, msg);
+    } else if (/not valid JSON/i.test(msg)) {
       row.baseline = 'invalid';
       row.acl = 'ok';
-      row.detail = msg;
+      appendDetail(row, msg);
+    } else {
+      row.baseline = 'invalid';
+      row.acl = 'unchecked';
+      appendDetail(row, msg);
     }
     return;
   }
 
   row.acl = 'ok';
-  const recorded = baseCheck.result && baseCheck.result.workspaceRoot;
-  row.workspaceRoot = recorded || null;
+  const recorded =
+    baseCheck.result && typeof baseCheck.result === 'object'
+      ? baseCheck.result.workspaceRoot
+      : undefined;
+  if (typeof recorded !== 'string' || !path.isAbsolute(recorded)) {
+    row.workspaceRoot = null;
+    row.baseline = 'invalid';
+    row.detail = 'active baseline missing absolute workspaceRoot';
+    return;
+  }
+  row.workspaceRoot = recorded;
   if (
     expectedWorkspaceRoot &&
-    recorded &&
     path.resolve(recorded).toLowerCase() !== path.resolve(expectedWorkspaceRoot).toLowerCase()
   ) {
     row.baseline = 'workspace_mismatch';
@@ -95,17 +125,28 @@ function inspectBaseline(row, { configDir, desc, expectedWorkspaceRoot, preloade
 
 function inspectCredentials(row, { configDir, desc, preloadedEnv }) {
   const envPath = path.join(configDir, envFileName(desc));
-  if (!preloadedEnv && !fs.existsSync(envPath)) {
+  if (preloadedEnv === undefined && !lstatExists(envPath)) {
     row.credentials = 'missing';
     return;
   }
-  const envCheck = preloadedEnv
-    ? { result: preloadedEnv, error: null }
-    : silenceStderr(() => readEnvFile(configDir, desc));
+  const envCheck =
+    preloadedEnv !== undefined
+      ? { result: preloadedEnv, error: null }
+      : silenceStderr(() => readEnvFile(configDir, desc));
   if (envCheck.error) {
-    row.acl = 'fail';
-    row.credentials = 'acl_error';
-    row.detail = String(envCheck.error.message || envCheck.error);
+    const msg = String(envCheck.error.message || envCheck.error);
+    if (/missing env file/i.test(msg)) {
+      row.credentials = 'missing';
+      return;
+    }
+    if (ACL_ERROR_RE.test(msg)) {
+      row.acl = 'fail';
+      row.credentials = 'acl_error';
+    } else {
+      row.credentials = 'invalid';
+      if (row.acl === 'missing') row.acl = 'unchecked';
+    }
+    appendDetail(row, msg);
     return;
   }
   const fileEnv = envCheck.result || {};
@@ -154,21 +195,28 @@ export function inspectWorkload({
     detail: null,
   };
 
-  if (!fs.existsSync(configDir)) {
+  if (!lstatExists(configDir)) {
     return row;
   }
 
-  let preloadedBaseline = null;
-  let preloadedEnv = null;
-  if (
-    IS_WIN &&
-    fs.existsSync(path.join(configDir, 'baseline', 'active.json')) &&
-    fs.existsSync(path.join(configDir, envFileName(desc)))
-  ) {
+  const baselinePath = path.join(configDir, 'baseline', 'active.json');
+  const envPath = path.join(configDir, envFileName(desc));
+  let preloadedBaseline;
+  let preloadedEnv;
+  if (IS_WIN && lstatExists(baselinePath) && lstatExists(envPath)) {
     const batched = silenceStderr(() => readBaselineAndEnvBatchedWin(configDir, desc));
     if (!batched.error && batched.result) {
       preloadedBaseline = batched.result.expectedBaseline;
       preloadedEnv = batched.result.fileEnv;
+    } else if (batched.error) {
+      const msg = String(batched.error.message || batched.error);
+      if (!MISSING_ERROR_RE.test(msg) && ACL_ERROR_RE.test(msg)) {
+        row.baseline = 'acl_error';
+        row.acl = 'fail';
+        row.credentials = 'acl_error';
+        row.detail = msg;
+        return row;
+      }
     }
   }
 
@@ -206,14 +254,26 @@ export function formatStatusTable(rows) {
     .join('\n') + '\n';
 }
 
-function parseArgs(argv) {
+function requireArgValue(argv, index, flag) {
+  const val = argv[index];
+  if (val === undefined || val.trim() === '' || val.startsWith('--')) {
+    throw new Error(`missing or invalid value for ${flag}`);
+  }
+  return val;
+}
+
+export function parseArgs(argv) {
   const out = { json: false, configRoot: '', workspaceRoot: '' };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--json') out.json = true;
-    else if (a === '--config-root') out.configRoot = argv[(i += 1)] || '';
-    else if (a === '--workspace-root') out.workspaceRoot = argv[(i += 1)] || '';
-    else throw new Error(`unknown argument ${a}`);
+    else if (a === '--config-root') {
+      i += 1;
+      out.configRoot = requireArgValue(argv, i, a);
+    } else if (a === '--workspace-root') {
+      i += 1;
+      out.workspaceRoot = requireArgValue(argv, i, a);
+    } else throw new Error(`unknown argument ${a}`);
   }
   return out;
 }
